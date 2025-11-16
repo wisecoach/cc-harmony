@@ -132,7 +132,6 @@ func (s *PublicPoolService) SendRawTransaction(
 			Str("fullhash", tx.Hash().Hex()).
 			Str("hashByType", tx.HashByType().Hex()).
 			Str("recipient", tx.To().Hex()).
-			Interface("tx", tx).
 			Msg("Submitted transaction")
 	}
 

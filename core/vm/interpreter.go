@@ -19,6 +19,7 @@ package vm
 import (
 	"fmt"
 	"hash"
+	"math/big"
 	"sync/atomic"
 
 	"github.com/harmony-one/harmony/internal/utils"
@@ -272,6 +273,12 @@ func (in *EVMInterpreter) Run(contract *Contract, input []byte, readOnly bool) (
 
 		// execute the operation
 		res, err = operation.execute(&pc, in, contract, mem, stack)
+		if op.String() == "CALL" && common.Bytes2Hex(input[:4]) == "d1b466a2" {
+			txId := new(big.Int).SetBytes(input[4:36])
+			index := new(big.Int).SetBytes(input[36:68])
+			maxDepthIndex := new(big.Int).SetBytes(input[68:100])
+			utils.Logger().Info().Msgf("pc %d op %s, Call simulate, txId=%d, index=%d, maxDepthIndex=%d", pc, op.String(), txId, index, maxDepthIndex)
+		}
 
 		// record the after executed operation content
 		if afterHook != nil {

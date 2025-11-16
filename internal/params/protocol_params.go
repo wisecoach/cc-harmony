@@ -9,7 +9,7 @@ const (
 	// MinGasLimit ...
 	MinGasLimit uint64 = 5000 // Minimum the gas limit may ever be.
 	// GenesisGasLimit ...
-	GenesisGasLimit uint64 = 4712388 // Gas limit of the Genesis block.
+	GenesisGasLimit uint64 = 47123880000 // Gas limit of the Genesis block.
 	// TestGenesisGasLimit ..
 	TestGenesisGasLimit uint64 = 80000000 // A Gas limit in testing of the Genesis block (set same as current mainnet)
 	// MaximumExtraDataSize ...
@@ -173,7 +173,7 @@ const (
 	Bn256PairingPerPointGasByzantium uint64 = 80000  // Byzantium per-point price for an elliptic curve pairing check
 	Bn256PairingPerPointGasIstanbul  uint64 = 34000  // Per-point price for an elliptic curve pairing check
 
-	//SHA3-FIPS Precompiled contracts gas price esstimation as per ethereum yellow paper appendix G
+	// SHA3-FIPS Precompiled contracts gas price esstimation as per ethereum yellow paper appendix G
 	Sha3FipsGas     uint64 = 30 // Once per SHA3-256 operation.
 	Sha3FipsWordGas uint64 = 6  // Once per word of the SHA3-256 operation's data.
 

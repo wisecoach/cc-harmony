@@ -126,7 +126,7 @@ func (p *StateProcessor) Process(
 		gp             = new(GasPool).AddGas(block.GasLimit())
 		blockStakeMsgs = make([]staking.StakeMsg, 0)
 	)
-
+	outcxs = make(types.CXReceipts, 0)
 	beneficiary, err := p.bc.GetECDSAFromCoinbase(header)
 	if err != nil {
 		return nil, nil, nil, nil, 0, nil, statedb, err
@@ -144,6 +144,7 @@ func (p *StateProcessor) Process(
 		}
 	} else {
 		if cxReceipt != nil {
+			utils.Logger().Debug().Interface("cx", cxReceipt).Msgf("Applied balance migration for block %d", header.Number().Uint64())
 			outcxs = append(outcxs, cxReceipt)
 			// only 1 cx per block
 			processTxsAndStxs = false
@@ -155,15 +156,15 @@ func (p *StateProcessor) Process(
 		// Iterate over and process the individual transactions
 		for i, tx := range block.Transactions() {
 			statedb.Prepare(tx.Hash(), block.Hash(), i)
-			receipt, cxReceipt, stakeMsgs, _, err := ApplyTransaction(
+			receipt, cxReceipts, stakeMsgs, _, err := ApplyTransaction(
 				p.bc, &beneficiary, gp, statedb, header, tx, usedGas, cfg,
 			)
 			if err != nil {
 				return nil, nil, nil, nil, 0, nil, statedb, err
 			}
 			receipts = append(receipts, receipt)
-			if cxReceipt != nil {
-				outcxs = append(outcxs, cxReceipt)
+			if cxReceipts != nil {
+				outcxs = append(outcxs, cxReceipts...)
 			}
 			if len(stakeMsgs) > 0 {
 				blockStakeMsgs = append(blockStakeMsgs, stakeMsgs...)
@@ -192,12 +193,14 @@ func (p *StateProcessor) Process(
 	// incomingReceipts should always be processed
 	// after transactions (to be consistent with the block proposal)
 	for _, cx := range block.IncomingReceipts() {
-		if err := ApplyIncomingReceipt(
-			p.bc.Config(), statedb, header, cx,
-		); err != nil {
+		newOutCxs, _, err := ApplyIncomingCXReceiptsProof(
+			p.bc, &beneficiary, gp, statedb, header, usedGas, cfg, cx,
+		)
+		if err != nil {
 			return nil, nil,
 				nil, nil, 0, nil, statedb, errors.New("[Process] Cannot apply incoming receipts")
 		}
+		outcxs = append(outcxs, newOutCxs...)
 	}
 
 	slashes := slash.Records{}
@@ -270,7 +273,7 @@ func getTransactionType(
 // and uses the input parameters for its environment. It returns the receipt
 // for the transaction, gas used and an error if the transaction failed,
 // indicating the block was invalid.
-func ApplyTransaction(bc ChainContext, author *common.Address, gp *GasPool, statedb *state.DB, header *block.Header, tx *types.Transaction, usedGas *uint64, cfg vm.Config) (*types.Receipt, *types.CXReceipt, []staking.StakeMsg, uint64, error) {
+func ApplyTransaction(bc ChainContext, author *common.Address, gp *GasPool, statedb *state.DB, header *block.Header, tx *types.Transaction, usedGas *uint64, cfg vm.Config) (*types.Receipt, []*types.CXReceipt, []staking.StakeMsg, uint64, error) {
 	config := bc.Config()
 	txType := getTransactionType(bc.Config(), header, tx)
 	if txType == types.InvalidTx {
@@ -303,6 +306,7 @@ func ApplyTransaction(bc ChainContext, author *common.Address, gp *GasPool, stat
 	// Create a new context to be used in the EVM environment
 	context := NewEVMContext(msg, header, bc, author)
 	context.TxType = txType
+	context.TxHash = tx.Hash()
 	// Create a new environment which holds all relevant information
 	// about the transaction and calling mechanisms.
 	vmenv := vm.NewEVM(context, statedb, config, cfg)
@@ -345,36 +349,40 @@ func ApplyTransaction(bc ChainContext, author *common.Address, gp *GasPool, stat
 	}
 	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 
-	var cxReceipt *types.CXReceipt
+	cxReceipts := make([]*types.CXReceipt, 0)
+	txHash := tx.HashByType()
 	// Do not create cxReceipt if EVM call failed
 	if txType == types.SubtractionOnly && !failedExe {
-		if vmenv.CXReceipt != nil {
+		if len(vmenv.CXReceipts) == 0 {
 			return nil, nil, nil, 0, errors.New("cannot have cross shard receipt via precompile and directly")
 		}
-		cxReceipt = &types.CXReceipt{
+		utils.Logger().Info().Interface("cxReceipt", vmenv.CXReceipts[0]).Msgf("ApplyTransaction: created cross shard receipt for tx %s", txHash.String())
+		cxReceipts = append(cxReceipts, &types.CXReceipt{
 			TxHash:    tx.Hash(),
 			From:      msg.From(),
 			To:        msg.To(),
 			ShardID:   tx.ShardID(),
 			ToShardID: tx.ToShardID(),
 			Amount:    msg.Value(),
-		}
+		})
 	} else {
 		if !failedExe {
-			if vmenv.CXReceipt != nil {
-				cxReceipt = vmenv.CXReceipt
+			if len(vmenv.CXReceipts) > 0 {
+				cxReceipts = vmenv.CXReceipts
 				// this tx.Hash needs to be the "original" tx.Hash
 				// since, in effect, we have added
 				// support for cross shard txs
 				// to eth txs
-				cxReceipt.TxHash = tx.HashByType()
+				for _, cxReceipt := range cxReceipts {
+					cxReceipt.TxHash = txHash
+				}
 			}
-		} else {
-			cxReceipt = nil
 		}
 	}
 
-	return receipt, cxReceipt, vmenv.StakeMsgs, result.UsedGas, err
+	utils.Logger().Info().Interface("cxs", cxReceipts).Msgf("ApplyTransaction: applied tx %s successfully, build %d new outcxs", txHash.String(), len(cxReceipts))
+
+	return receipt, cxReceipts, vmenv.StakeMsgs, result.UsedGas, err
 }
 
 // ApplyStakingTransaction attempts to apply a staking transaction to the given state database
@@ -393,6 +401,7 @@ func ApplyStakingTransaction(
 
 	// Create a new context to be used in the EVM environment
 	context := NewEVMContext(msg, header, bc, author)
+	context.TxHash = tx.Hash()
 
 	// Create a new environment which holds all relevant information
 	// about the transaction and calling mechanisms.
@@ -424,31 +433,121 @@ func ApplyStakingTransaction(
 	return receipt, gas, nil
 }
 
-// ApplyIncomingReceipt will add amount into ToAddress in the receipt
-func ApplyIncomingReceipt(
-	config *params.ChainConfig, db *state.DB,
-	header *block.Header, cxp *types.CXReceiptsProof,
-) error {
+// ApplyIncomingCXReceiptsProof will add amount into ToAddress in the receipt
+func ApplyIncomingCXReceiptsProof(
+	bc ChainContext, author *common.Address, gp *GasPool, statedb *state.DB, header *block.Header, usedGas *uint64, cfg vm.Config, cxp *types.CXReceiptsProof,
+) ([]*types.CXReceipt, uint64, error) {
 	if cxp == nil {
-		return nil
+		return make([]*types.CXReceipt, 0), *usedGas, nil
 	}
 
-	for _, cx := range cxp.Receipts {
-		if cx == nil || cx.To == nil { // should not happend
-			return errors.Errorf(
-				"ApplyIncomingReceipts: Invalid incomingReceipt! %v", cx,
-			)
+	utils.Logger().Info().Msgf("ApplyIncomingCXReceiptsProof: number of receipts to process: %d", len(cxp.Receipts))
+	cxReceipts := make([]*types.CXReceipt, 0)
+	for i, cx := range cxp.Receipts {
+		cxReceipt, cxGas, err := applyIncomingCXReceipt(bc, author, gp, statedb, header, usedGas, cfg, cx)
+		if err != nil {
+			utils.Logger().Warn().Err(err).Interface("cxReceipt", cx).Msgf("apply cxReceipt failed, continue to apply next cx, current index: %d", i)
+			continue
 		}
-		utils.Logger().Info().Interface("receipt", cx).
-			Msgf("ApplyIncomingReceipts: ADDING BALANCE %d", cx.Amount)
-
-		if !db.Exist(*cx.To) {
-			db.CreateAccount(*cx.To)
-		}
-		db.AddBalance(*cx.To, cx.Amount)
-		db.IntermediateRoot(config.IsS3(header.Epoch()))
+		cxReceipts = append(cxReceipts, cxReceipt...)
+		*usedGas += cxGas
 	}
-	return nil
+	return cxReceipts, *usedGas, nil
+}
+
+func applyIncomingCXReceipt(
+	bc ChainContext, author *common.Address, gp *GasPool, db *state.DB, header *block.Header, usedGas *uint64, cfg vm.Config, cx *types.CXReceipt,
+) ([]*types.CXReceipt, uint64, error) {
+	if cx == nil || cx.To == nil { // should not happend
+		return make([]*types.CXReceipt, 0), *usedGas, errors.Errorf(
+			"ApplyIncomingReceipts: Invalid incomingReceipt! %v", cx,
+		)
+	}
+	utils.Logger().Info().Interface("receipt", cx).
+		Msgf("ApplyIncomingReceipts: ADDING BALANCE %d", cx.Amount)
+
+	config := bc.Config()
+	if !db.Exist(*cx.To) {
+		db.CreateAccount(*cx.To)
+	}
+	db.AddBalance(*cx.To, cx.Amount)
+	db.IntermediateRoot(config.IsS3(header.Epoch()))
+
+	code := db.GetCode(*cx.To)
+	// if not cross call, just transfer than return
+	if len(code) == 0 {
+		utils.Logger().Debug().Interface("cx", cx).
+			Msgf("ApplyIncomingReceipts: simple transfer, no code to execute")
+		return make([]*types.CXReceipt, 0), *usedGas, nil
+	}
+
+	input := cx.Input
+	if common.Bytes2Hex(input[:4]) == "d1b466a2" {
+		if len(input) < 100 {
+			utils.Logger().Panic().Interface("cx", cx).Msgf("input < 100: %s", common.Bytes2Hex(input))
+		}
+		txId := new(big.Int).SetBytes(input[4:36])
+		index := new(big.Int).SetBytes(input[36:68])
+		maxDepthIndex := new(big.Int).SetBytes(input[68:100])
+		utils.Logger().Info().Interface("cx", cx).Msgf("ApplyIncomingReceipt simulate, txId=%d, index=%d, maxDepthIndex=%d", txId, index, maxDepthIndex)
+	}
+
+	msg := cx.AsMessage()
+
+	// Create a new context to be used in the EVM environment
+	context := NewEVMContext(msg, header, bc, author)
+	context.TxHash = cx.TxHash
+	// Create a new environment which holds all relevant information
+	// about the transaction and calling mechanisms.
+	vmenv := vm.NewEVM(context, db, config, cfg)
+	// Apply the transaction to the current state (included in the env)
+	result, err := ApplyCXReceiptMessage(vmenv, msg, gp)
+	if err != nil {
+		return make([]*types.CXReceipt, 0), *usedGas, err
+	}
+	// Update the state with pending changes
+	var root []byte
+	if config.IsS3(header.Epoch()) {
+		db.Finalise(true)
+	} else {
+		root = db.IntermediateRoot(config.IsS3(header.Epoch())).Bytes()
+	}
+	*usedGas += result.UsedGas
+
+	failedExe := result.VMErr != nil
+	// Create a new receipt for the transaction, storing the intermediate root and gas used by the tx
+	// based on the eip phase, we're passing whether the root touch-delete accounts.
+	receipt := types.NewReceipt(root, failedExe, *usedGas)
+	receipt.TxHash = cx.TxHash
+	receipt.GasUsed = result.UsedGas
+	// if the transaction created a contract, store the creation address in the receipt.
+	if msg.To() == nil {
+		receipt.ContractAddress = crypto.CreateAddress(vmenv.Context.Origin, cx.Nonce)
+	}
+
+	// Set the receipt logs and create a bloom for filtering
+	if config.IsReceiptLog(header.Epoch()) {
+		receipt.Logs = db.GetLogs(cx.TxHash, header.Number().Uint64(), header.Hash())
+	}
+	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
+
+	cxReceipts := make([]*types.CXReceipt, 0)
+	if !failedExe {
+		if len(vmenv.CXReceipts) > 0 {
+			cxReceipts = vmenv.CXReceipts
+			// this tx.Hash needs to be the "original" tx.Hash
+			// since, in effect, we have added
+			// support for cross shard txs
+			// to eth txs
+			for _, cxReceipt := range cxReceipts {
+				cxReceipt.TxHash = cx.TxHash
+			}
+		}
+	}
+
+	utils.Logger().Info().Msgf("ApplyIncomingCXReceiptsProof: applied cxReceipt successfully, build %d new outcxs", len(cxReceipts))
+
+	return cxReceipts, result.UsedGas, err
 }
 
 // StakingToMessage returns the staking transaction as a core.Message.
@@ -599,7 +698,7 @@ func MayBalanceMigration(
 					gasPool.SubGas(params.TxGasXShard)
 					return cx, nil
 				}
-				//return nil, errors.Wrap(ErrNoMigrationPossible, "MayBalanceMigration: cx is nil")
+				// return nil, errors.Wrap(ErrNoMigrationPossible, "MayBalanceMigration: cx is nil")
 				return nil, nil
 			}
 		}

@@ -18,6 +18,8 @@ package vm
 
 import (
 	"errors"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/harmony-one/harmony/internal/utils"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -941,18 +943,53 @@ func makeLog(size int) executionFunc {
 		}
 
 		d := memory.GetCopy(mStart.Int64(), mSize.Int64())
-		interpreter.evm.StateDB.AddLog(&types.Log{
-			Address: contract.Address(),
-			Topics:  topics,
-			Data:    d,
-			// This is a non-consensus field, but assigned here because
-			// core/state doesn't know the current block number.
+		log := &types.Log{
+			Address:     contract.Address(),
+			Topics:      topics,
+			Data:        d,
 			BlockNumber: interpreter.evm.BlockNumber.Uint64(),
-		})
+		}
+
+		interpreter.evm.StateDB.AddLog(log)
+
+		if size > 0 {
+			txClosedEventSig := crypto.Keccak256Hash([]byte("TxClosed(uint256,bool)"))
+			if topics[0] == txClosedEventSig {
+				extractTxClosedEvent(topics, d, interpreter)
+			}
+		}
 
 		interpreter.intPool.put(mStart, mSize)
 		return nil, nil
 	}
+}
+
+func extractTxClosedEvent(topics []common.Hash, data []byte, interpreter *EVMInterpreter) {
+	// TxClosed事件结构：
+	// topics[0]: 事件签名哈希
+	// topics[1]: txId (uint256)
+	// data: commit (bool)
+
+	if len(data) < 64 { // 至少需要64字节 (32字节txId + 32字节commit)
+		utils.Logger().Error().Msg("TxClosed event: insufficient data")
+		return
+	}
+
+	// 解析data字段
+	// data布局: [32字节: txId] [32字节: commit]
+	txIdBytes := data[:32]
+	commitBytes := data[32:64]
+
+	txId := new(big.Int).SetBytes(txIdBytes)
+	commit := new(big.Int).SetBytes(commitBytes).Sign() != 0
+
+	// 打印提取到的事件数据
+	utils.Logger().Info().
+		Str("txHash", interpreter.evm.Context.TxHash.Hex()).
+		Str("event", "TxClosed").
+		Str("txId", txId.String()).
+		Bool("commit", commit).
+		Msg("Extracted TxClosed event data")
 }
 
 // opPush1 is a specialized version of pushN

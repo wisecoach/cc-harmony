@@ -7,7 +7,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/harmony-one/harmony/block"
-	internal_common "github.com/harmony-one/harmony/internal/common"
 )
 
 // MarshalJSON marshals as JSON.
@@ -20,26 +19,24 @@ func (r CXReceipt) MarshalJSON() ([]byte, error) {
 		ShardID   uint32      `json:"shardID"`
 		ToShardID uint32      `json:"toShardID"`
 		Amount    *big.Int    `json:"amount"`
+		Input     []byte      `json:"input"`
+		GasPrice  *big.Int    `json:"gasPrice"`
+		Nonce     uint64      `json:"nonce"`
 	}
 	var enc CXReceipt
 	enc.Amount = r.Amount
 	enc.ShardID = r.ShardID
 	enc.ToShardID = r.ToShardID
 	enc.TxHash = r.TxHash
-	address, err := internal_common.AddressToBech32(r.From)
-	if err != nil {
-		return nil, err
-	}
-	enc.From = address
+	enc.From = r.From.Hex()
 	if r.To == nil {
-		address = ""
+		enc.To = ""
 	} else {
-		address, err = internal_common.AddressToBech32(*r.To)
+		enc.To = r.To.Hex()
 	}
-	if err != nil {
-		return nil, err
-	}
-	enc.To = address
+	enc.Input = r.Input
+	enc.GasPrice = r.GasPrice
+	enc.Nonce = r.Nonce
 	return json.Marshal(&enc)
 }
 
@@ -52,6 +49,9 @@ func (r *CXReceipt) UnmarshalJSON(input []byte) error {
 		ShardID   uint32       `json:"shardID"`
 		ToShardID uint32       `json:"toShardID"`
 		Amount    *big.Int     `json:"amount"`
+		Input     []byte       `json:"input"`
+		GasPrice  *big.Int     `json:"gasPrice"`
+		Nonce     uint64       `json:"nonce"`
 	}
 	var dec CXReceipt
 	var err error
@@ -65,20 +65,16 @@ func (r *CXReceipt) UnmarshalJSON(input []byte) error {
 	if dec.From == "" {
 		return errors.New("missing required field 'from' for CXReceipt")
 	}
-	r.From, err = internal_common.Bech32ToAddress(dec.From)
-	if err != nil {
-		return err
-	}
+	r.From = common.HexToAddress(dec.From)
 	r.ShardID = dec.ShardID
-	to, err := internal_common.Bech32ToAddress(dec.To)
-	if err != nil {
-		return err
-	}
-	*r.To = to
+	*r.To = common.HexToAddress(dec.To)
 	r.ToShardID = dec.ToShardID
 	if dec.Amount != nil {
 		r.Amount = dec.Amount
 	}
+	r.Input = dec.Input
+	r.GasPrice = dec.GasPrice
+	r.Nonce = dec.Nonce
 	return nil
 }
 

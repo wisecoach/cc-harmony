@@ -75,7 +75,7 @@ func (consensus *Consensus) ProposeNewBlock(commitSigs chan []byte) (*types.Bloc
 
 	// Add VRF
 	if consensus.Blockchain().Config().IsVRF(header.Epoch()) {
-		//generate a new VRF for the current block
+		// generate a new VRF for the current block
 		if err := consensus.GenerateVrfAndProof(header); err != nil {
 			return nil, err
 		}
@@ -134,8 +134,9 @@ func (consensus *Consensus) ProposeNewBlock(commitSigs chan []byte) (*types.Bloc
 	// one epoch prior the shut down
 	receiptsList := consensus.proposeReceiptsProof()
 
+	utils.Logger().Info().Msgf("[ProposeNewBlock] number of receipts to propose: %d", len(receiptsList))
 	if len(receiptsList) != 0 {
-		if err := worker.CommitReceipts(receiptsList); err != nil {
+		if err := worker.CommitReceipts(receiptsList, beneficiary); err != nil {
 			return nil, err
 		}
 	}

@@ -17,6 +17,8 @@
 package vm
 
 import (
+	"github.com/harmony-one/harmony/internal/utils"
+	"math"
 	"math/big"
 	"sync/atomic"
 	"time"
@@ -61,7 +63,7 @@ type (
 	UndelegateFunc      func(db StateDB, rosettaTracer RosettaTracer, stakeMsg *stakingTypes.Undelegate) error
 	CollectRewardsFunc  func(db StateDB, rosettaTracer RosettaTracer, stakeMsg *stakingTypes.CollectRewards) error
 	// Used for migrating delegations via the staking precompile
-	//MigrateDelegationsFunc    func(db StateDB, migrationMsg *stakingTypes.MigrationMsg) ([]interface{}, error)
+	// MigrateDelegationsFunc    func(db StateDB, migrationMsg *stakingTypes.MigrationMsg) ([]interface{}, error)
 	CalculateMigrationGasFunc func(db StateDB, migrationMsg *stakingTypes.MigrationMsg, homestead bool, istanbul bool) (uint64, error)
 )
 
@@ -171,6 +173,7 @@ type Context struct {
 	VRF         common.Hash    // Provides information for VRF
 
 	TxType types.TransactionType
+	Nonce  uint64
 
 	CreateValidator       CreateValidatorFunc
 	EditValidator         EditValidatorFunc
@@ -179,6 +182,7 @@ type Context struct {
 	CollectRewards        CollectRewardsFunc
 	CalculateMigrationGas CalculateMigrationGasFunc
 
+	TxHash    common.Hash
 	ShardID   uint32 // Used by staking and cross shard transfer precompile
 	NumShards uint32 // Used by cross shard transfer precompile
 }
@@ -220,8 +224,8 @@ type EVM struct {
 	callGasTemp uint64
 	// stored temporarily by stakingPrecompile and cleared immediately after return
 	// (although the EVM object itself is ephemeral)
-	StakeMsgs []stakingTypes.StakeMsg
-	CXReceipt *types.CXReceipt
+	StakeMsgs  []stakingTypes.StakeMsg
+	CXReceipts []*types.CXReceipt
 }
 
 // NewEVM returns a new EVM. The returned EVM is not thread safe and should
@@ -234,9 +238,10 @@ func NewEVM(ctx Context, statedb StateDB, chainConfig *params.ChainConfig, vmCon
 		chainConfig:  chainConfig,
 		chainRules:   chainConfig.Rules(ctx.EpochNumber),
 		interpreters: make([]Interpreter, 0, 1),
+		CXReceipts:   make([]*types.CXReceipt, 0),
 	}
 
-	//if chainConfig.IsS3(ctx.EpochNumber) {
+	// if chainConfig.IsS3(ctx.EpochNumber) {
 	//	to be implemented by EVM-C and Wagon PRs.
 	//	if vmConfig.EWASMInterpreter != "" {
 	//	 extIntOpts := strings.Split(vmConfig.EWASMInterpreter, ":")
@@ -250,7 +255,7 @@ func NewEVM(ctx Context, statedb StateDB, chainConfig *params.ChainConfig, vmCon
 	//		evm.interpreters = append(evm.interpreters, NewEWASMInterpreter(evm, vmConfig))
 	//	}
 	//	panic("No supported ewasm interpreter yet.")
-	//}
+	// }
 
 	// vmConfig.EVMInterpreter will be used by EVM-C, it won't be checked here
 	// as we always want to have the built-in EVM as the failover option.
@@ -276,6 +281,40 @@ func (evm *EVM) Interpreter() Interpreter {
 	return evm.interpreter
 }
 
+func (evm *EVM) getShardId(addr common.Address) uint32 {
+	shardNum := evm.NumShards
+	shardBits := int(math.Ceil(math.Log2(float64(shardNum))))
+	if shardBits <= 0 || shardBits > 160 {
+		return 0 // 或者返回错误
+	}
+	// 将整个字节数组转换为大整数
+	bigInt := new(big.Int).SetBytes(addr[:])
+	// 右移保留前k位
+	bigInt.Rsh(bigInt, uint(160-shardBits))
+	shardId := uint32(bigInt.Int64())
+	return shardId
+}
+
+func (evm *EVM) crossCall(caller ContractRef, addr common.Address, input []byte, gas uint64, value *big.Int) (ret []byte, leftOverGas uint64, err error) {
+	// Cross-shard call
+	cxReceipt := &types.CXReceipt{
+		TxHash:    evm.Context.TxHash,
+		From:      caller.Address(),
+		To:        &addr,
+		Input:     make([]byte, len(input)),
+		ShardID:   evm.ShardID,
+		ToShardID: evm.getShardId(addr),
+		Amount:    new(big.Int).Set(value),
+		GasPrice:  evm.Context.GasPrice,
+		Nonce:     evm.Context.Nonce,
+	}
+	copy(cxReceipt.Input, input)
+	evm.CXReceipts = append(evm.CXReceipts, cxReceipt)
+	utils.Logger().Info().Interface("cx", cxReceipt).Msgf("Cross-shard call from shard %d to shard %d, value=%s, input=%s", evm.ShardID, evm.getShardId(addr), value.String(), common.Bytes2Hex(input[:6]))
+	// In cross-shard call, we just return nil as output and consume all gas
+	return nil, gas - 5000, nil
+}
+
 // Call executes the contract associated with the addr with the given input as
 // parameters. It also handles any necessary value transfer required and takes
 // the necessary steps to create accounts and reverses the state in case of an
@@ -288,6 +327,20 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 	// Fail if we're trying to execute above the call depth limit
 	if evm.depth > int(params.CallCreateDepth) {
 		return nil, gas, ErrDepth
+	}
+
+	if common.Bytes2Hex(input[:4]) == "d1b466a2" {
+		txId := new(big.Int).SetBytes(input[4:36])
+		index := new(big.Int).SetBytes(input[36:68])
+		maxDepthIndex := new(big.Int).SetBytes(input[68:100])
+		utils.Logger().Info().Msgf("Call simulate, txId=%d, index=%d, maxDepthIndex=%d", txId, index, maxDepthIndex)
+	}
+
+	utils.Logger().Info().Msgf("Call from shard %d to shard %d, addr %s, input=%s", evm.ShardID, evm.getShardId(addr), addr.Hex(), common.Bytes2Hex(input[:4]))
+
+	targetShardId := evm.getShardId(addr)
+	if evm.ShardID != targetShardId {
+		return evm.crossCall(caller, addr, input, gas, value)
 	}
 
 	txType := evm.Context.TxType
@@ -333,7 +386,9 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 		}
 		evm.StateDB.CreateAccount(addr)
 	}
-	evm.Transfer(evm.StateDB, caller.Address(), to.Address(), value, txType)
+	if evm.getShardId(caller.Address()) == evm.ShardID {
+		evm.Transfer(evm.StateDB, caller.Address(), to.Address(), value, txType)
+	}
 
 	codeHash := evm.StateDB.GetCodeHash(addr)
 	code := evm.StateDB.GetCode(addr)
@@ -381,6 +436,12 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 // CallCode differs from Call in the sense that it executes the given address'
 // code with the caller as context.
 func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, gas uint64, value *big.Int) (ret []byte, leftOverGas uint64, err error) {
+	utils.Logger().Info().Msgf("Callcode from shard %d to shard %d", evm.ShardID, evm.getShardId(addr))
+	targetShardId := evm.getShardId(addr)
+	if evm.ShardID != targetShardId {
+		return evm.crossCall(caller, addr, input, gas, nil)
+	}
+
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -420,6 +481,12 @@ func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, 
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []byte, gas uint64) (ret []byte, leftOverGas uint64, err error) {
+	utils.Logger().Info().Msgf("Delegate call from shard %d to shard %d", evm.ShardID, evm.getShardId(addr))
+	targetShardId := evm.getShardId(addr)
+	if evm.ShardID != targetShardId {
+		return evm.crossCall(caller, addr, input, gas, nil)
+	}
+
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -452,6 +519,12 @@ func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []by
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte, gas uint64) (ret []byte, leftOverGas uint64, err error) {
+	utils.Logger().Info().Msgf("Static call from shard %d to shard %d", evm.ShardID, evm.getShardId(addr))
+	targetShardId := evm.getShardId(addr)
+	if evm.ShardID != targetShardId {
+		return evm.crossCall(caller, addr, input, gas, nil)
+	}
+
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}

@@ -146,7 +146,7 @@ func (c *stakingPrecompile) RunWriteCapable(
 		return nil, evm.CollectRewards(evm.StateDB, rosettaBlockTracer, collectRewards)
 	}
 	// Migrate is not supported in precompile and will be done in a batch hard fork
-	//if migrationMsg, ok := stakeMsg.(*stakingTypes.MigrationMsg); ok {
+	// if migrationMsg, ok := stakeMsg.(*stakingTypes.MigrationMsg); ok {
 	//	stakeMsgs, err := evm.MigrateDelegations(evm.StateDB, migrationMsg)
 	//	if err != nil {
 	//		return nil, err
@@ -160,7 +160,7 @@ func (c *stakingPrecompile) RunWriteCapable(
 	//		}
 	//		return nil, nil
 	//	}
-	//}
+	// }
 	return nil, errors.New("[StakingPrecompile] Received incompatible stakeMsg from staking.ParseStakeMsg")
 }
 
@@ -233,7 +233,7 @@ func (c *crossShardXferPrecompile) RunWriteCapable(
 	// make sure that cxReceipt is already nil to
 	// prevent multiple calls to the precompile
 	// in the same transaction
-	if evm.CXReceipt != nil {
+	if len(evm.CXReceipts) == 0 {
 		return nil, errors.New("cannot call cross shard precompile again in same tx")
 	}
 	fromAddress, toAddress, fromShardID, toShardID, value, err :=
@@ -267,13 +267,13 @@ func (c *crossShardXferPrecompile) RunWriteCapable(
 	// note that the transaction hash is added by state_processor.go to this receipt
 	// and that the receiving shard does not care about the `From` but we use the original
 	// instead of the precompile address for consistency
-	evm.CXReceipt = &types.CXReceipt{
+	evm.CXReceipts = append(evm.CXReceipts, &types.CXReceipt{
 		From:      fromAddress,
 		To:        &toAddress,
 		ShardID:   fromShardID,
 		ToShardID: toShardID,
 		Amount:    value,
-	}
+	})
 	return nil, nil
 }
 

@@ -81,7 +81,7 @@ type StateTransition struct {
 // Message represents a message sent to a contract.
 type Message interface {
 	From() common.Address
-	//FromFrontier() (common.Address, error)
+	// FromFrontier() (common.Address, error)
 	To() *common.Address
 
 	GasPrice() *big.Int
@@ -156,6 +156,10 @@ func ApplyMessage(evm *vm.EVM, msg Message, gp *GasPool) (ExecutionResult, error
 // ApplyStakingMessage computes the new state for staking message
 func ApplyStakingMessage(evm *vm.EVM, msg Message, gp *GasPool) (uint64, error) {
 	return NewStateTransition(evm, msg, gp).StakingTransitionDb()
+}
+
+func ApplyCXReceiptMessage(evm *vm.EVM, msg Message, gp *GasPool) (ExecutionResult, error) {
+	return NewStateTransition(evm, msg, gp).CXReceiptTransitionDb()
 }
 
 // to returns the recipient of the message.
@@ -243,7 +247,7 @@ func (st *StateTransition) TransitionDb() (ExecutionResult, error) {
 		ret, st.gas, vmErr = evm.Call(sender, st.to(), st.data, st.gas, st.value)
 	}
 	if vmErr != nil {
-		utils.Logger().Debug().Err(vmErr).Msg("VM returned with error")
+		utils.Logger().Info().Err(vmErr).Msg("VM returned with error")
 		// The only possible consensus-error would be if there wasn't
 		// sufficient balance to make the transfer happen. The first
 		// balance transfer may never fail.
@@ -400,4 +404,66 @@ func (st *StateTransition) StakingTransitionDb() (usedGas uint64, err error) {
 	st.collectGas()
 
 	return st.gasUsed(), err
+}
+
+func (st *StateTransition) CXReceiptTransitionDb() (ExecutionResult, error) {
+	// buyGas from amount
+	st.gas += st.msg.Gas()
+	st.initialGas = st.msg.Gas()
+	mgval := new(big.Int).Mul(new(big.Int).SetUint64(st.msg.Gas()), st.gasPrice)
+	if st.value.Cmp(mgval) < 0 {
+		return ExecutionResult{}, errors.New("insufficient amount to pay for gas")
+	}
+
+	msg := st.msg
+	sender := vm.AccountRef(msg.From())
+	homestead := st.evm.ChainConfig().IsS3(st.evm.EpochNumber) // s3 includes homestead
+	istanbul := st.evm.ChainConfig().IsIstanbul(st.evm.EpochNumber)
+	contractCreation := msg.To() == nil
+
+	// Pay intrinsic gas
+	gas, err := vm.IntrinsicGas(st.data, contractCreation, homestead, istanbul, false)
+	if err != nil {
+		return ExecutionResult{}, err
+	}
+	if err = st.useGas(gas); err != nil {
+		return ExecutionResult{}, fmt.Errorf("%w: have %d, want %d", ErrIntrinsicGas, st.gas, gas)
+	}
+
+	evm := st.evm
+
+	var ret []byte
+	// All VM errors are valid except for insufficient balance, therefore returned separately
+	var vmErr error
+
+	if contractCreation {
+		ret, _, st.gas, vmErr = evm.Create(sender, st.data, st.gas, st.value)
+	} else {
+		ret, st.gas, vmErr = evm.Call(sender, st.to(), st.data, st.gas, st.value)
+	}
+	if vmErr != nil {
+		utils.Logger().Info().Err(vmErr).Msg("VM returned with error")
+		if errors.Is(vmErr, vm.ErrInsufficientBalance) {
+			return ExecutionResult{}, vmErr
+		}
+	}
+
+	// Apply refund counter, capped to half of the used gas.
+	refund := st.gasUsed() / 2
+	if refund > st.state.GetRefund() {
+		refund = st.state.GetRefund()
+	}
+	st.gas += refund
+	st.gp.AddGas(st.gas)
+
+	// pay the gas fee from the st.value, now subtract the used gas fee from st.value
+	usedValue := new(big.Int).Sub(st.value, new(big.Int).Mul(new(big.Int).SetUint64(st.gas), st.gasPrice))
+	st.state.SubBalance(*st.msg.To(), usedValue)
+	st.collectGas()
+
+	return ExecutionResult{
+		ReturnData: ret,
+		UsedGas:    st.gasUsed(),
+		VMErr:      vmErr,
+	}, err
 }

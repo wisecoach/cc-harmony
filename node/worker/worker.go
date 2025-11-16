@@ -75,7 +75,7 @@ func New(
 	header := blockfactory.NewFactory(chain.Config()).NewHeader(epoch).With().
 		ParentHash(parent.Hash()).
 		Number(num.Add(num, common.Big1)).
-		GasLimit(worker.GasFloor(epoch)). //core.CalcGasLimit(parent, worker.gasFloor, worker.gasCeil)).
+		GasLimit(worker.GasFloor(epoch)). // core.CalcGasLimit(parent, worker.gasFloor, worker.gasCeil)).
 		Time(big.NewInt(timestamp)).
 		ShardID(chain.ShardID()).
 		Header()
@@ -90,8 +90,8 @@ func newWorker(config *params.ChainConfig, chain, beacon core.BlockChain) *Worke
 		factory:  blockfactory.NewFactory(config),
 		chain:    chain,
 		beacon:   beacon,
-		gasFloor: 80000000,
-		gasCeil:  120000000,
+		gasFloor: 8000000000,
+		gasCeil:  12000000000,
 	}
 }
 
@@ -210,6 +210,12 @@ func (w *Worker) CommitTransactions(
 	// HARMONY TXNS
 	normalTxns := types.NewTransactionsByPriceAndNonce(w.current.signer, w.current.ethSigner, pendingNormal)
 
+	nums := ""
+	for address, transactions := range pendingNormal {
+		nums += fmt.Sprintf("%s: %d, ", address.Hex(), len(transactions))
+	}
+	utils.Logger().Info().Msgf("Committing normal transactions: %s", nums)
+
 	w.CommitSortedTransactions(normalTxns, coinbase)
 
 	// STAKING - only beaconchain process staking transaction
@@ -295,7 +301,7 @@ func (w *Worker) commitTransaction(
 ) error {
 	snap := w.current.state.Snapshot()
 	gasUsed := w.current.header.GasUsed()
-	receipt, cx, stakeMsgs, _, err := core.ApplyTransaction(
+	receipt, cxs, stakeMsgs, _, err := core.ApplyTransaction(
 		w.chain,
 		&coinbase,
 		w.current.gasPool,
@@ -309,28 +315,30 @@ func (w *Worker) commitTransaction(
 	if err != nil {
 		w.current.state.RevertToSnapshot(snap)
 		utils.Logger().Error().
-			Err(err).Interface("txn", tx).
+			Err(err).Str("txHash", tx.Hash().String()).
 			Msg("Transaction failed commitment")
 		return errNilReceipt
 	}
 	if receipt == nil {
-		utils.Logger().Warn().Interface("tx", tx).Interface("cx", cx).Msg("Receipt is Nil!")
+		utils.Logger().Warn().Interface("tx", tx).Interface("cxs", cxs).Msg("Receipt is Nil!")
 		return errNilReceipt
 	}
 
+	utils.Logger().Info().Str("txHash", tx.Hash().Hex()).
+		Uint64("txGasLimit", tx.GasLimit()).
+		Uint64("gasPool", uint64(*w.current.gasPool)).
+		Interface("cxs", cxs).
+		Msgf("Successfully committed transaction %d, add outcxs = [%d+%d]", len(w.current.txs)+1, len(w.current.outcxs), len(cxs))
 	w.current.txs = append(w.current.txs, tx)
 	w.current.receipts = append(w.current.receipts, receipt)
 	w.current.logs = append(w.current.logs, receipt.Logs...)
 	w.current.stakeMsgs = append(w.current.stakeMsgs, stakeMsgs...)
-
-	if cx != nil {
-		w.current.outcxs = append(w.current.outcxs, cx)
-	}
+	w.current.outcxs = append(w.current.outcxs, cxs...)
 	return nil
 }
 
 // CommitReceipts commits a list of already verified incoming cross shard receipts
-func (w *Worker) CommitReceipts(receiptsList []*types.CXReceiptsProof) error {
+func (w *Worker) CommitReceipts(receiptsList []*types.CXReceiptsProof, coinbase common.Address) error {
 	if w.current.gasPool == nil {
 		w.current.gasPool = new(core.GasPool).AddGas(w.current.header.GasLimit())
 	}
@@ -343,12 +351,16 @@ func (w *Worker) CommitReceipts(receiptsList []*types.CXReceiptsProof) error {
 		)
 	}
 
-	for _, cx := range receiptsList {
-		if err := core.ApplyIncomingReceipt(
-			w.config, w.current.state, w.current.header, cx,
-		); err != nil {
+	for _, cxsProof := range receiptsList {
+		gasUsed := w.current.header.GasUsed()
+		outcxs, _, err := core.ApplyIncomingCXReceiptsProof(
+			w.chain, &coinbase, w.current.gasPool, w.current.state, w.current.header, &gasUsed, vm.Config{}, cxsProof,
+		)
+		w.current.header.SetGasUsed(gasUsed)
+		if err != nil {
 			return errors.Wrapf(err, "Failed applying cross-shard receipts")
 		}
+		w.current.outcxs = append(w.current.outcxs, outcxs...)
 	}
 	w.current.incxs = append(w.current.incxs, receiptsList...)
 	return nil
@@ -364,7 +376,7 @@ func (w *Worker) UpdateCurrent() (Environment, error) {
 	header := w.factory.NewHeader(epoch).With().
 		ParentHash(parent.Hash()).
 		Number(num.Add(num, common.Big1)).
-		GasLimit(core.CalcGasLimit(parent, w.GasFloor(epoch), w.GasCeil())).
+		GasLimit(w.GasFloor(epoch)).
 		Time(big.NewInt(timestamp)).
 		ShardID(w.chain.ShardID()).
 		Header()
@@ -568,7 +580,7 @@ func (w *Worker) FinalizeNewBlock(
 
 	// Put shard state into header
 	if shardState != nil && len(shardState.Shards) != 0 {
-		//we store shardstatehash in header only before prestaking epoch (header v0,v1,v2)
+		// we store shardstatehash in header only before prestaking epoch (header v0,v1,v2)
 		if !w.config.IsPreStaking(w.current.header.Epoch()) {
 			w.current.header.SetShardStateHash(shardState.Hash())
 		}
@@ -627,9 +639,9 @@ func (w *Worker) FinalizeNewBlock(
 }
 
 func (w *Worker) GasFloor(epoch *big.Int) uint64 {
-	if w.config.IsBlockGas30M(epoch) {
-		return 30_000_000
-	}
+	// if w.config.IsBlockGas30M(epoch) {
+	// 	return 30_000_000
+	// }
 
 	return w.gasFloor
 }

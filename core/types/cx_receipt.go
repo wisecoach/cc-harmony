@@ -3,6 +3,7 @@ package types
 import (
 	"bytes"
 	"encoding/binary"
+	"github.com/harmony-one/harmony/internal/utils"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -20,6 +21,9 @@ type CXReceipt struct {
 	ShardID   uint32
 	ToShardID uint32
 	Amount    *big.Int
+	Input     []byte
+	GasPrice  *big.Int
+	Nonce     uint64
 }
 
 // Copy makes a deep copy of the receiver.
@@ -33,7 +37,23 @@ func (r *CXReceipt) Copy() *CXReceipt {
 		cpy.To = &to
 	}
 	cpy.Amount = new(big.Int).Set(cpy.Amount)
+	cpy.GasPrice = new(big.Int).Set(cpy.GasPrice)
+	copy(cpy.Input, r.Input)
 	return &cpy
+}
+
+func (r *CXReceipt) AsMessage() *Message {
+	return &Message{
+		to:         r.To,
+		from:       r.From,
+		nonce:      r.Nonce,
+		amount:     r.Amount,
+		gasLimit:   r.Amount.Uint64() / r.GasPrice.Uint64(),
+		gasPrice:   r.GasPrice,
+		data:       r.Input,
+		checkNonce: false,
+		txType:     InCXReceipt,
+	}
 }
 
 // CXReceipts is a list of CXReceipt
@@ -77,6 +97,9 @@ func (cs CXReceipts) MaxToShardID() uint32 {
 		return maxShardID
 	}
 	for i := 0; i < len(cs); i++ {
+		if cs[i] == nil {
+			utils.Logger().Error().Interface("cs", cs).Msg("[MaxToShardID] found nil CXReceipt in CXReceipts")
+		}
 		if maxShardID < cs[i].ToShardID {
 			maxShardID = cs[i].ToShardID
 		}
